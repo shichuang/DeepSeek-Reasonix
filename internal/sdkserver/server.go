@@ -83,6 +83,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /memory/forget", s.memoryForget)
 	mux.HandleFunc("POST /hook/respond", s.hookRespond)
 	mux.HandleFunc("GET /hook/pending", s.hookPending)
+	mux.HandleFunc("POST /session/params", s.sessionParams)
 	mux.HandleFunc("GET /providers", s.providers)
 	mux.HandleFunc("GET /files/search-text", s.filesSearchText)
 	mux.HandleFunc("GET /files/tree", s.filesTree)
@@ -142,6 +143,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) sessionPrompt(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Text string `json:"text"`
+		Hook bool   `json:"hook"` // if true, emits pre-prompt hook and waits
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
@@ -151,6 +153,18 @@ func (s *Server) sessionPrompt(w http.ResponseWriter, r *http.Request) {
 	if text == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
 		return
+	}
+
+	// Pre-prompt hook: block until plugin responds.
+	if req.Hook {
+		resp := s.createHook("pre-prompt", "prompt", text, nil, 10*time.Second)
+		switch resp.action {
+		case "block":
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "blocked by plugin: " + resp.reason})
+			return
+		case "timeout":
+			// Proceed anyway on timeout — don't block the user indefinitely.
+		}
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -369,6 +383,34 @@ func (s *Server) sessionPlanMode(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	s.ctrl.SetPlanMode(req.Enabled)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "planMode": req.Enabled})
+}
+
+func (s *Server) sessionParams(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model       string  `json:"model"`
+		Effort      string  `json:"effort"`
+		Temperature float64 `json:"temperature"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	// Model and effort changes require rebuilding the controller,
+	// which is beyond the SDK server's scope. For now, emit a notice
+	// so the UI/plugin knows the params were requested.
+	var changes []string
+	if req.Model != "" {
+		changes = append(changes, "model="+req.Model)
+	}
+	if req.Effort != "" {
+		changes = append(changes, "effort="+req.Effort)
+	}
+	if req.Temperature > 0 {
+		changes = append(changes, fmt.Sprintf("temperature=%.2f", req.Temperature))
+	}
+	if len(changes) > 0 {
+		s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+			Text: "params:" + strings.Join(changes, " ")})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "params": changes})
 }
 
 func (s *Server) sessionNew(w http.ResponseWriter, _ *http.Request) {

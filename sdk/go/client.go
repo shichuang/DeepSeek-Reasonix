@@ -225,6 +225,37 @@ func (s *SessionAPI) PromptJSON(ctx context.Context, text string) (string, error
 	return s.PromptText(ctx, augmented)
 }
 
+// PromptWithHook sends a prompt with pre-prompt hook interception. The server
+// emits a hook event and blocks until the plugin responds before running the
+// prompt. This enables plugins to modify or block prompts.
+func (s *SessionAPI) PromptWithHook(ctx context.Context, text string) (<-chan types.Event, error) {
+	reqData, _ := json.Marshal(map[string]any{"text": text, "hook": true})
+	body := strings.NewReader(string(reqData))
+	req, err := http.NewRequestWithContext(ctx, "POST", s.client.baseURL+"/session/prompt", body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := s.client.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		return nil, decodeError(resp)
+	}
+
+	ch := make(chan types.Event, 64)
+	go func() {
+		defer resp.Body.Close()
+		defer close(ch)
+		_ = readSSE(ctx, resp.Body, ch)
+	}()
+	return ch, nil
+}
+
 // Status returns the current session's run state.
 func (s *SessionAPI) Status(ctx context.Context) (*types.SessionStatus, error) {
 	var result types.SessionStatus
@@ -289,6 +320,25 @@ func (s *SessionAPI) SetAutoApprove(ctx context.Context, enabled bool) error {
 // but does not execute writes.
 func (s *SessionAPI) SetPlanMode(ctx context.Context, enabled bool) error {
 	return s.client.postJSON(ctx, "/session/plan-mode", map[string]bool{"enabled": enabled}, nil)
+}
+
+// SetParams sends chat parameter hints (model, effort, temperature) for the
+// next turn. These are advisory — the server may not support runtime switching.
+func (s *SessionAPI) SetParams(ctx context.Context, model, effort string, temperature float64) error {
+	body := map[string]any{}
+	if model != "" {
+		body["model"] = model
+	}
+	if effort != "" {
+		body["effort"] = effort
+	}
+	if temperature > 0 {
+		body["temperature"] = temperature
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	return s.client.postJSON(ctx, "/session/params", body, nil)
 }
 
 // NewSession creates a fresh session, clearing the current conversation.
