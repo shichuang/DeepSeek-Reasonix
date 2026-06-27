@@ -345,6 +345,23 @@ func (s *SessionAPI) GetSystem(ctx context.Context) (string, error) {
 	return result.Text, nil
 }
 
+// SetHeaders injects HTTP headers for LLM provider requests.
+// Set a value to "" to remove it.
+func (s *SessionAPI) SetHeaders(ctx context.Context, headers map[string]string) error {
+	return s.client.postJSON(ctx, "/session/headers", map[string]any{"headers": headers}, nil)
+}
+
+// GetHeaders returns the current LLM request headers.
+func (s *SessionAPI) GetHeaders(ctx context.Context) (map[string]string, error) {
+	var result struct {
+		Headers map[string]string `json:"headers"`
+	}
+	if err := s.client.getJSON(ctx, "/session/headers", &result); err != nil {
+		return nil, err
+	}
+	return result.Headers, nil
+}
+
 // SetAutoApprove toggles auto-approval of all tool calls. When enabled, tools
 // run without prompting — useful for headless/CI operation.
 func (s *SessionAPI) SetAutoApprove(ctx context.Context, enabled bool) error {
@@ -689,4 +706,13 @@ func (t *ToolAPI) List(ctx context.Context) ([]map[string]any, error) {
 		return nil, err
 	}
 	return result.Tools, nil
+}
+
+// Modify updates a registered tool's description and/or schema.
+func (t *ToolAPI) Modify(ctx context.Context, name, description string, schema json.RawMessage) error {
+	return t.client.postJSON(ctx, "/tool/modify", map[string]any{
+		"name":        name,
+		"description": description,
+		"schema":      schema,
+	}, nil)
 }

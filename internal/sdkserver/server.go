@@ -45,6 +45,9 @@ type Server struct {
 	systemMu    sync.Mutex
 	systemExtra string
 
+	headerMu      sync.Mutex
+	customHeaders map[string]string
+
 	toolMu      sync.Mutex
 	customTools map[string]customTool // registered via SDK Tool.Register
 }
@@ -64,13 +67,14 @@ type hookResponse struct {
 // New builds a Server. bc must be the controller's event sink.
 func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, version string) *Server {
 	return &Server{
-		ctrl:         ctrl,
-		bc:           bc,
-		addr:         socketPath,
-		version:      version,
-		pendingHooks: make(map[string]chan hookResponse),
-		shellEnv:     make(map[string]string),
-		customTools:  make(map[string]customTool),
+		ctrl:          ctrl,
+		bc:            bc,
+		addr:          socketPath,
+		version:       version,
+		pendingHooks:  make(map[string]chan hookResponse),
+		shellEnv:      make(map[string]string),
+		customHeaders: make(map[string]string),
+		customTools:   make(map[string]customTool),
 	}
 }
 
@@ -98,6 +102,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /session/env", s.sessionEnvGet)
 	mux.HandleFunc("POST /session/system", s.sessionSystem)
 	mux.HandleFunc("GET /session/system", s.sessionSystemGet)
+	mux.HandleFunc("POST /session/headers", s.sessionHeaders)
+	mux.HandleFunc("GET /session/headers", s.sessionHeadersGet)
+	mux.HandleFunc("POST /tool/modify", s.toolModify)
 	mux.HandleFunc("POST /session/auto-approve", s.sessionAutoApprove)
 	mux.HandleFunc("POST /session/plan-mode", s.sessionPlanMode)
 	mux.HandleFunc("POST /session/new", s.sessionNew)
@@ -436,6 +443,18 @@ func (s *Server) sessionShell(w http.ResponseWriter, r *http.Request) {
 	}
 	s.envMu.Unlock()
 
+	// Pre-command hook: block until plugin responds.
+	resp := s.createHook("command-execute", "shell", cmd, nil, 5*time.Second)
+	switch resp.action {
+	case "block":
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "blocked by plugin: " + resp.reason})
+		return
+	case "modify":
+		if resp.modifiedText != "" {
+			cmd = resp.modifiedText
+		}
+	}
+
 	s.ctrl.RunShell(cmd)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -495,6 +514,70 @@ func (s *Server) sessionSystemGet(w http.ResponseWriter, _ *http.Request) {
 	text := s.systemExtra
 	s.systemMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"text": text})
+}
+
+func (s *Server) sessionHeaders(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Headers map[string]string `json:"headers"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.headerMu.Lock()
+	for k, v := range req.Headers {
+		if v == "" {
+			delete(s.customHeaders, k)
+		} else {
+			s.customHeaders[k] = v
+		}
+	}
+	s.headerMu.Unlock()
+
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+		Text: fmt.Sprintf("chat.headers updated: %d headers", len(req.Headers))})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionHeadersGet(w http.ResponseWriter, _ *http.Request) {
+	s.headerMu.Lock()
+	h := make(map[string]string, len(s.customHeaders))
+	for k, v := range s.customHeaders {
+		h[k] = v
+	}
+	s.headerMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"headers": h})
+}
+
+func (s *Server) toolModify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Schema      json.RawMessage `json:"schema"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.toolMu.Lock()
+	t, ok := s.customTools[req.Name]
+	if !ok {
+		s.toolMu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tool not found"})
+		return
+	}
+	if req.Description != "" {
+		t.description = req.Description
+	}
+	if len(req.Schema) > 0 {
+		t.schema = req.Schema
+	}
+	s.customTools[req.Name] = t
+	s.toolMu.Unlock()
+
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+		Text: fmt.Sprintf("tool modified: %s", req.Name)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) sessionAutoApprove(w http.ResponseWriter, r *http.Request) {
