@@ -37,6 +37,12 @@ type Server struct {
 	hookMu       sync.Mutex
 	pendingHooks map[string]chan hookResponse
 	hookSeq      int
+
+	envMu    sync.Mutex
+	shellEnv map[string]string
+
+	systemMu    sync.Mutex
+	systemExtra string
 }
 
 type hookResponse struct {
@@ -53,6 +59,7 @@ func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, vers
 		addr:         socketPath,
 		version:      version,
 		pendingHooks: make(map[string]chan hookResponse),
+		shellEnv:     make(map[string]string),
 	}
 }
 
@@ -76,6 +83,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /session/approve", s.sessionApprove)
 	mux.HandleFunc("POST /session/answer", s.sessionAnswer)
 	mux.HandleFunc("POST /session/shell", s.sessionShell)
+	mux.HandleFunc("POST /session/env", s.sessionEnv)
+	mux.HandleFunc("GET /session/env", s.sessionEnvGet)
+	mux.HandleFunc("POST /session/system", s.sessionSystem)
+	mux.HandleFunc("GET /session/system", s.sessionSystemGet)
 	mux.HandleFunc("POST /session/auto-approve", s.sessionAutoApprove)
 	mux.HandleFunc("POST /session/plan-mode", s.sessionPlanMode)
 	mux.HandleFunc("POST /session/new", s.sessionNew)
@@ -176,6 +187,13 @@ func (s *Server) sessionPrompt(w http.ResponseWriter, r *http.Request) {
 			// Proceed anyway on timeout.
 		}
 	}
+
+	// Inject system prompt augmentation from plugins.
+	s.systemMu.Lock()
+	if s.systemExtra != "" {
+		text = s.systemExtra + "\n\n" + text
+	}
+	s.systemMu.Unlock()
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -368,13 +386,82 @@ func (s *Server) sessionShell(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
 		return
 	}
-	if strings.TrimSpace(req.Command) == "" {
+	cmd := strings.TrimSpace(req.Command)
+	if cmd == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "command is required"})
 		return
 	}
-	// RunShell submits the command as a user shell invocation ("!" prefix).
-	s.ctrl.RunShell(req.Command)
+
+	// Merge plugin-injected env vars into the command.
+	s.envMu.Lock()
+	if len(s.shellEnv) > 0 {
+		var prefix strings.Builder
+		for k, v := range s.shellEnv {
+			fmt.Fprintf(&prefix, "%s=%q ", k, v)
+		}
+		cmd = prefix.String() + cmd
+	}
+	s.envMu.Unlock()
+
+	s.ctrl.RunShell(cmd)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionEnv(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	s.envMu.Lock()
+	for k, v := range req.Env {
+		if v == "" {
+			delete(s.shellEnv, k)
+		} else {
+			s.shellEnv[k] = v
+		}
+	}
+	s.envMu.Unlock()
+
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+		Text: fmt.Sprintf("shell.env updated: %d vars", len(req.Env))})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionEnvGet(w http.ResponseWriter, _ *http.Request) {
+	s.envMu.Lock()
+	env := make(map[string]string, len(s.shellEnv))
+	for k, v := range s.shellEnv {
+		env[k] = v
+	}
+	s.envMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"env": env})
+}
+
+func (s *Server) sessionSystem(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	s.systemMu.Lock()
+	s.systemExtra = strings.TrimSpace(req.Text)
+	s.systemMu.Unlock()
+
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+		Text: fmt.Sprintf("system prompt augmented: %d chars", len(s.systemExtra))})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionSystemGet(w http.ResponseWriter, _ *http.Request) {
+	s.systemMu.Lock()
+	text := s.systemExtra
+	s.systemMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"text": text})
 }
 
 func (s *Server) sessionAutoApprove(w http.ResponseWriter, r *http.Request) {

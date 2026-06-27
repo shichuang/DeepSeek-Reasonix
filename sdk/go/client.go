@@ -310,6 +310,39 @@ func (s *SessionAPI) Shell(ctx context.Context, command string) error {
 	return s.client.postJSON(ctx, "/session/shell", map[string]string{"command": command}, nil)
 }
 
+// SetEnv injects environment variables into all subsequent shell commands.
+// Set a value to "" to remove it.
+func (s *SessionAPI) SetEnv(ctx context.Context, env map[string]string) error {
+	return s.client.postJSON(ctx, "/session/env", map[string]any{"env": env}, nil)
+}
+
+// GetEnv returns the current shell environment overrides.
+func (s *SessionAPI) GetEnv(ctx context.Context) (map[string]string, error) {
+	var result struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := s.client.getJSON(ctx, "/session/env", &result); err != nil {
+		return nil, err
+	}
+	return result.Env, nil
+}
+
+// SetSystem augments the system prompt for all subsequent turns. Set to "" to clear.
+func (s *SessionAPI) SetSystem(ctx context.Context, text string) error {
+	return s.client.postJSON(ctx, "/session/system", map[string]string{"text": text}, nil)
+}
+
+// GetSystem returns the current system prompt augmentation.
+func (s *SessionAPI) GetSystem(ctx context.Context) (string, error) {
+	var result struct {
+		Text string `json:"text"`
+	}
+	if err := s.client.getJSON(ctx, "/session/system", &result); err != nil {
+		return "", err
+	}
+	return result.Text, nil
+}
+
 // SetAutoApprove toggles auto-approval of all tool calls. When enabled, tools
 // run without prompting — useful for headless/CI operation.
 func (s *SessionAPI) SetAutoApprove(ctx context.Context, enabled bool) error {
