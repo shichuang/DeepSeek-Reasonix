@@ -79,7 +79,7 @@ func Discover(roots []string, maxDepth int) ([]Discovered, error) {
 				return nil
 			}
 			m, err := loadManifest(path)
-			if err != nil {
+			if err != nil || m == nil {
 				return nil
 			}
 			out = append(out, Discovered{

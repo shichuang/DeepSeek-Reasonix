@@ -84,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /hook/respond", s.hookRespond)
 	mux.HandleFunc("GET /hook/pending", s.hookPending)
 	mux.HandleFunc("POST /session/params", s.sessionParams)
+	mux.HandleFunc("POST /session/compact", s.sessionCompact)
 	mux.HandleFunc("GET /providers", s.providers)
 	mux.HandleFunc("GET /files/search-text", s.filesSearchText)
 	mux.HandleFunc("GET /files/tree", s.filesTree)
@@ -411,6 +412,28 @@ func (s *Server) sessionParams(w http.ResponseWriter, r *http.Request) {
 			Text: "params:" + strings.Join(changes, " ")})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "params": changes})
+}
+
+func (s *Server) sessionCompact(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Instructions string `json:"instructions"`
+		Hook         bool   `json:"hook"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	if req.Hook {
+		resp := s.createHook("pre-compact", "compact", req.Instructions, nil, 10*time.Second)
+		if resp.action == "block" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "blocked by plugin: " + resp.reason})
+			return
+		}
+	}
+
+	if err := s.ctrl.Compact(r.Context(), req.Instructions); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) sessionNew(w http.ResponseWriter, _ *http.Request) {

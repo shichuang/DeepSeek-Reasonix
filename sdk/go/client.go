@@ -351,6 +351,17 @@ func (s *SessionAPI) DeleteSession(ctx context.Context, path string) error {
 	return s.client.postJSON(ctx, "/session/delete", map[string]string{"path": path}, nil)
 }
 
+// Compact triggers context compaction with optional instructions. When hook is
+// true, a pre-compact hook is emitted and the server blocks until a plugin
+// responds.
+func (s *SessionAPI) Compact(ctx context.Context, instructions string, hook bool) error {
+	body := map[string]any{"instructions": instructions}
+	if hook {
+		body["hook"] = true
+	}
+	return s.client.postJSON(ctx, "/session/compact", body, nil)
+}
+
 // --- Files API ---
 
 // FilesAPI provides read-only file access scoped to the workspace root.
