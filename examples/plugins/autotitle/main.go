@@ -62,6 +62,11 @@ func main() {
 		providers, _ := client.Config.Providers(ctx)
 		log.Printf("autotitle: safety mode — %d skills, %d MCP servers loaded",
 			len(providers.Skills), len(providers.MCP))
+
+		// Register a custom tool that the agent can call.
+		_ = client.Tool.Register(ctx, "get_autotitle_status", "Returns the current autotitle plugin status",
+			[]byte(`{"type":"object","properties":{},"required":[]}`))
+		log.Printf("autotitle: registered get_autotitle_status tool")
 	}
 
 	events, err := client.Events.SubscribeWithRetry(ctx, 0)
@@ -160,6 +165,12 @@ func handleHook(ctx context.Context, client *reasonixsdk.Client, text string, re
 		}
 		_ = client.Hook.Respond(ctx, id, "allow", "")
 		log.Printf("autotitle: ✅ allowed chat message (hook %s)", id)
+
+	case "tool-execute":
+		// Respond with tool output for plugin-registered tools.
+		_ = client.Hook.Modify(ctx, id, "autotitle: active, sessions monitored", "tool result")
+		log.Printf("autotitle: 🔧 executed tool hook %s", id)
+
 	default:
 		_ = client.Hook.Respond(ctx, id, "allow", "")
 		log.Printf("autotitle: ✅ allowed hook %s on %s", kind, id)

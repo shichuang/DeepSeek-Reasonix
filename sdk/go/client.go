@@ -36,6 +36,7 @@ type Client struct {
 	Config  *ConfigAPI
 	Memory  *MemoryAPI
 	Hook    *HookAPI
+	Tool    *ToolAPI
 
 	onClose func() error
 }
@@ -81,6 +82,7 @@ func DialWithOptions(ctx context.Context, socketPath string, opts DialOptions) (
 	c.Config = &ConfigAPI{client: c}
 	c.Memory = &MemoryAPI{client: c}
 	c.Hook = &HookAPI{client: c}
+	c.Tool = &ToolAPI{client: c}
 
 	// Verify connectivity.
 	if _, err := c.Health.Check(ctx); err != nil {
@@ -657,4 +659,34 @@ func (h *HookAPI) Pending(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return result.Pending, nil
+}
+
+// --- Tool API ---
+
+// ToolAPI lets plugins register custom tools that the agent can call.
+// Registered tools are exposed to the agent via an in-process MCP bridge.
+type ToolAPI struct {
+	client *Client
+}
+
+// Register adds a custom tool definition. The agent will be able to call
+// this tool. When called, the server emits a hook:tool-execute event.
+// The plugin must respond via Hook.Respond with the tool output.
+func (t *ToolAPI) Register(ctx context.Context, name, description string, schema json.RawMessage) error {
+	return t.client.postJSON(ctx, "/tool/register", map[string]any{
+		"name":        name,
+		"description": description,
+		"schema":      schema,
+	}, nil)
+}
+
+// List returns all registered custom tools.
+func (t *ToolAPI) List(ctx context.Context) ([]map[string]any, error) {
+	var result struct {
+		Tools []map[string]any `json:"tools"`
+	}
+	if err := t.client.getJSON(ctx, "/tool/list", &result); err != nil {
+		return nil, err
+	}
+	return result.Tools, nil
 }

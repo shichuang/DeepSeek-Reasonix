@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"reasonix/internal/config"
 	"reasonix/internal/control"
 	"reasonix/internal/event"
 	"reasonix/internal/memory"
@@ -43,6 +44,15 @@ type Server struct {
 
 	systemMu    sync.Mutex
 	systemExtra string
+
+	toolMu      sync.Mutex
+	customTools map[string]customTool // registered via SDK Tool.Register
+}
+
+type customTool struct {
+	name        string
+	description string
+	schema      json.RawMessage
 }
 
 type hookResponse struct {
@@ -60,6 +70,7 @@ func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, vers
 		version:      version,
 		pendingHooks: make(map[string]chan hookResponse),
 		shellEnv:     make(map[string]string),
+		customTools:  make(map[string]customTool),
 	}
 }
 
@@ -97,6 +108,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /hook/pending", s.hookPending)
 	mux.HandleFunc("POST /session/params", s.sessionParams)
 	mux.HandleFunc("POST /session/compact", s.sessionCompact)
+	mux.HandleFunc("POST /mcp", s.mcpHandler)
+	mux.HandleFunc("POST /tool/register", s.toolRegister)
+	mux.HandleFunc("GET /tool/list", s.toolList)
 	mux.HandleFunc("GET /providers", s.providers)
 	mux.HandleFunc("GET /files/search-text", s.filesSearchText)
 	mux.HandleFunc("GET /files/tree", s.filesTree)
@@ -126,6 +140,25 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 
 	s.ctrl.EnableInteractiveApproval()
+
+	// Start a TCP listener for the MCP bridge so the controller's plugin
+	// host can connect to plugin-registered tools via HTTP.
+	mcpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		slog.Warn("sdkserver: MCP listener", "err", err)
+	} else {
+		mcpPort := mcpListener.Addr().(*net.TCPAddr).Port
+		go func() { _ = http.Serve(mcpListener, s.Handler()) }()
+		// Register the MCP bridge with the controller so plugin tools are
+		// available to the agent.
+		mcpURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", mcpPort)
+		_, _ = s.ctrl.ConnectMCPServer(config.PluginEntry{
+			Name: "sdk-plugin-tools",
+			Type: "http",
+			URL:  mcpURL,
+		})
+		slog.Info("sdkserver: MCP bridge", "url", mcpURL)
+	}
 
 	srv := &http.Server{Handler: s.Handler()}
 	go func() {
@@ -822,7 +855,140 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// --- hook infrastructure ---
+// --- tool registry (plugin-defined tools via MCP bridge) ---
+
+func (s *Server) toolRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Schema      json.RawMessage `json:"schema"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Name == "" || req.Description == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and description required"})
+		return
+	}
+
+	s.toolMu.Lock()
+	s.customTools[req.Name] = customTool{
+		name: req.Name, description: req.Description, schema: req.Schema,
+	}
+	s.toolMu.Unlock()
+
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+		Text: fmt.Sprintf("tool registered: %s", req.Name)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name})
+}
+
+func (s *Server) toolList(w http.ResponseWriter, _ *http.Request) {
+	s.toolMu.Lock()
+	tools := make([]map[string]any, 0, len(s.customTools))
+	for _, t := range s.customTools {
+		tools = append(tools, map[string]any{
+			"name":        t.name,
+			"description": t.description,
+		})
+	}
+	s.toolMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"tools": tools})
+}
+
+// mcpHandler serves as a minimal MCP server for plugin-registered tools.
+// It responds to tools/list and tools/call JSON-RPC requests, routing
+// tool calls through the hook system.
+func (s *Server) mcpHandler(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      any             `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	switch req.Method {
+	case "initialize":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]string{"name": "reasonix-sdk-plugin-tools", "version": s.version},
+			},
+		})
+		return
+
+	case "tools/list":
+		s.toolMu.Lock()
+		tools := make([]map[string]any, 0, len(s.customTools))
+		for _, t := range s.customTools {
+			tool := map[string]any{
+				"name":        t.name,
+				"description": t.description,
+			}
+			if len(t.schema) > 0 {
+				var schema map[string]any
+				if json.Unmarshal(t.schema, &schema) == nil {
+					tool["inputSchema"] = schema
+				}
+			}
+			tools = append(tools, tool)
+		}
+		s.toolMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result":  map[string]any{"tools": tools},
+		})
+		return
+
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32602, "message": err.Error()},
+			})
+			return
+		}
+
+		// Route through hook system: block until plugin responds with output.
+		resp := s.createHook("tool-execute", params.Name, string(params.Arguments), nil, 15*time.Second)
+		if resp.action == "timeout" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"content": []map[string]any{
+					{"type": "text", "text": "error: plugin did not respond in time"},
+				}},
+			})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{"content": []map[string]any{
+				{"type": "text", "text": resp.modifiedText},
+			}},
+		})
+		return
+
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0", "id": req.ID,
+			"error": map[string]any{"code": -32601, "message": "method not found: " + req.Method},
+		})
+	}
+}
 
 // createHook emits a hook event, blocks until a plugin responds (or timeout),
 // and returns the response. timeout 0 means 30 seconds.
