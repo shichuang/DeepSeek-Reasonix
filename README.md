@@ -60,8 +60,63 @@
   two models together (executor + planner) in separate, cache-stable sessions.
 - **Plugin-driven.** External tools run as subprocesses over stdio JSON-RPC
   (MCP-compatible). Built-in tools self-register at compile time.
+- **SDK Plugin System.** 🆕 Write plugins in Go that intercept and modify every
+  aspect of the agent loop — prompts, tool calls, shell commands, system prompts,
+  LLM parameters. Inspired by [OPENCODE](https://opencode.ai). Plugins run as
+  standalone processes connected via Unix socket. Global plugins in
+  `~/.reasonix/plugins/` auto-start on `reasonix sdk`.
 - **Zero-friction distribution.** `CGO_ENABLED=0` single binary; cross-compile
   to six targets with one command. The only dependency is a TOML parser.
+
+## SDK Plugin System 🆕
+
+Reasonix now includes a plugin SDK (`reasonix sdk`) that exposes 41 HTTP
+endpoints over a Unix socket, with a Go client library at `sdk/go/`.
+
+```bash
+# Start Reasonix in SDK mode (global plugins auto-start)
+reasonix sdk
+
+# Write a plugin in Go
+package main
+
+import reasonixsdk "reasonix/sdk/go"
+
+func main() {
+    client, _ := reasonixsdk.StartAndDial(ctx, reasonixsdk.StartOptions{})
+    defer client.Close()
+
+    // Intercept every prompt before it reaches the LLM
+    client.Session.SetSystem(ctx, "Always respond in Chinese.")
+    events, _ := client.Session.PromptWithHook(ctx, "Explain goroutines")
+    // ...
+}
+```
+
+| Capability | Status |
+|---|---|
+| Intercept & modify prompts (`chat.message`) | ✅ |
+| Block/allow tool calls (`tool.execute`) | ✅ |
+| Inject shell env vars (`shell.env`) | ✅ |
+| Augment system prompt (`system.transform`) | ✅ |
+| Register custom tools (`tool {}`) | ✅ |
+| Set chat params (`chat.params`) | ✅ |
+| Set LLM headers (`chat.headers`) | ✅ |
+| Session compaction hooks | ✅ |
+| Global plugin auto-start | ✅ |
+| Plugin manifest (`reasonix-plugin.json`) | ✅ |
+| Plugin manager CLI (`reasonix-plugin`) | ✅ |
+
+```bash
+# Manage plugins
+reasonix-plugin list                    # list all installed plugins
+reasonix-plugin info <dir>              # show plugin details
+reasonix-plugin discover <dirs...>     # scan for plugins
+```
+
+See `examples/plugins/` for reference implementations:<br/>
+&emsp;`autotitle` — auto-names sessions, demonstrates hooks + tool registration<br/>
+&emsp;`handoff` — generates session handoff summaries<br/>
 
 ## Install
 
