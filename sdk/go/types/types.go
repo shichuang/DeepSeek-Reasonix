@@ -168,6 +168,8 @@ type ConfigResult struct {
 	WorkspaceRoot string `json:"workspaceRoot"`
 	SessionDir    string `json:"sessionDir"`
 	Model         string `json:"model"`
+	ServerURL     string `json:"serverUrl"`
+	Version       string `json:"version"`
 }
 
 // AskAnswer is the user's answer to one AskQuestion.

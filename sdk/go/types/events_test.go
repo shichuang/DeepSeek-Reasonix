@@ -1,7 +1,9 @@
 package types
 
 import (
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestEventIsDone(t *testing.T) {
@@ -186,8 +188,13 @@ func TestApproveAll(t *testing.T) {
 	ch <- Event{Kind: "TurnDone"}
 	close(ch)
 
+	var mu sync.Mutex
 	var approved []string
-	approve := func(id string) { approved = append(approved, id) }
+	approve := func(id string) {
+		mu.Lock()
+		approved = append(approved, id)
+		mu.Unlock()
+	}
 
 	out := ApproveAll(ch, approve)
 	var kinds []string
@@ -195,10 +202,14 @@ func TestApproveAll(t *testing.T) {
 		kinds = append(kinds, e.Kind)
 	}
 
-	// Wait a moment for the goroutine approval to fire.
-	// In practice the channel drain ensures the goroutine ran.
-	if len(approved) != 1 || approved[0] != "a1" {
-		t.Errorf("approve calls = %v, want [a1]", approved)
+	// Give the async approval goroutine time to fire.
+	time.Sleep(10 * time.Millisecond)
+
+	mu.Lock()
+	got := append([]string{}, approved...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "a1" {
+		t.Errorf("approve calls = %v, want [a1]", got)
 	}
 	if len(kinds) != 3 {
 		t.Errorf("output events = %d, want 3", len(kinds))

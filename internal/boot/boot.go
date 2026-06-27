@@ -97,6 +97,9 @@ type Options struct {
 	// (for example ACP session/new). They are connected eagerly for this
 	// controller but are not persisted to reasonix.toml.
 	ExtraPlugins []plugin.Spec
+	// ExtraHooks are additional hook definitions supplied by a transport layer
+	// (e.g. the SDK server). They are appended to the resolved hooks from config.
+	ExtraHooks []hook.ResolvedHook
 	// TokenMode selects how much optional context/tool surface this session exposes
 	// at boot. Empty/full preserves the normal capability surface. "economy" keeps
 	// the core coding tools visible and moves skills, MCP, LSP, web_fetch,
@@ -496,8 +499,12 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// the agent loop and PermissionRequest/UserPromptSubmit/Stop at the controller
 	// boundary.
 	hooksTrusted := hook.IsTrusted(root, "")
+	loadedHooks := hook.Load(hook.LoadOptions{ProjectRoot: root, Trusted: hooksTrusted})
+	if len(opts.ExtraHooks) > 0 {
+		loadedHooks = append(loadedHooks, opts.ExtraHooks...)
+	}
 	hookRunner := hook.NewRunner(
-		hook.Load(hook.LoadOptions{ProjectRoot: root, Trusted: hooksTrusted}),
+		loadedHooks,
 		root, nil,
 		func(msg string) { sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: msg}) },
 	)

@@ -50,6 +50,8 @@ type Server struct {
 
 	toolMu      sync.Mutex
 	customTools map[string]customTool // registered via SDK Tool.Register
+
+	mcpListener net.Listener // pre-started MCP TCP listener (optional)
 }
 
 type customTool struct {
@@ -76,6 +78,12 @@ func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, vers
 		customHeaders: make(map[string]string),
 		customTools:   make(map[string]customTool),
 	}
+}
+
+// SetMCPListener assigns a pre-started TCP listener for the MCP bridge.
+// Call before ListenAndServe.
+func (s *Server) SetMCPListener(ln net.Listener) {
+	s.mcpListener = ln
 }
 
 // SocketPath returns the Unix socket path the server listens on.
@@ -113,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /memory/forget", s.memoryForget)
 	mux.HandleFunc("POST /hook/respond", s.hookRespond)
 	mux.HandleFunc("GET /hook/pending", s.hookPending)
+	mux.HandleFunc("POST /hook/execute", s.hookExecute)
 	mux.HandleFunc("POST /session/params", s.sessionParams)
 	mux.HandleFunc("POST /session/compact", s.sessionCompact)
 	mux.HandleFunc("POST /mcp", s.mcpHandler)
@@ -148,16 +157,18 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	s.ctrl.EnableInteractiveApproval()
 
-	// Start a TCP listener for the MCP bridge so the controller's plugin
-	// host can connect to plugin-registered tools via HTTP.
-	mcpListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		slog.Warn("sdkserver: MCP listener", "err", err)
-	} else {
-		mcpPort := mcpListener.Addr().(*net.TCPAddr).Port
-		go func() { _ = http.Serve(mcpListener, s.Handler()) }()
-		// Register the MCP bridge with the controller so plugin tools are
-		// available to the agent.
+	// Start MCP bridge: use pre-started listener or create one.
+	mcpLn := s.mcpListener
+	if mcpLn == nil {
+		var err error
+		mcpLn, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			slog.Warn("sdkserver: MCP listener", "err", err)
+		}
+	}
+	if mcpLn != nil {
+		mcpPort := mcpLn.Addr().(*net.TCPAddr).Port
+		go func() { _ = http.Serve(mcpLn, s.Handler()) }()
 		mcpURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", mcpPort)
 		_, _ = s.ctrl.ConnectMCPServer(config.PluginEntry{
 			Name: "sdk-plugin-tools",
@@ -339,6 +350,8 @@ func (s *Server) config(w http.ResponseWriter, _ *http.Request) {
 		"workspaceRoot": s.ctrl.WorkspaceRoot(),
 		"sessionDir":    s.ctrl.SessionDir(),
 		"model":         s.ctrl.Label(),
+		"serverUrl":     "unix://" + s.addr,
+		"version":       s.version,
 	})
 }
 
@@ -606,9 +619,6 @@ func (s *Server) sessionParams(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	// Model and effort changes require rebuilding the controller,
-	// which is beyond the SDK server's scope. For now, emit a notice
-	// so the UI/plugin knows the params were requested.
 	var changes []string
 	if req.Model != "" {
 		changes = append(changes, "model="+req.Model)
@@ -1156,6 +1166,34 @@ func (s *Server) hookPending(w http.ResponseWriter, _ *http.Request) {
 		ids = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"pending": ids})
+}
+
+func (s *Server) hookExecute(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Event    string          `json:"event"`
+		ToolName string          `json:"tool_name"`
+		ToolArgs json.RawMessage `json:"tool_args"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	switch payload.Event {
+	case "PreToolUse":
+		resp := s.createHook("pre-tool", payload.ToolName, string(payload.ToolArgs), payload.ToolArgs, 10*time.Second)
+		if resp.action == "block" {
+			writeJSON(w, http.StatusOK, map[string]any{"verdict": "block", "reason": resp.reason})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"verdict": "allow"})
+	case "PostToolUse":
+		s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo,
+			Text: fmt.Sprintf("post-tool: %s", payload.ToolName)})
+		writeJSON(w, http.StatusOK, map[string]any{"verdict": "allow"})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown event: " + payload.Event})
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
