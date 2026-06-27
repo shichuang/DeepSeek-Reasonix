@@ -40,8 +40,9 @@ type Server struct {
 }
 
 type hookResponse struct {
-	action string // "allow" | "block"
-	reason string
+	action       string // "allow" | "block" | "modify"
+	reason       string
+	modifiedText string
 }
 
 // New builds a Server. bc must be the controller's event sink.
@@ -156,15 +157,23 @@ func (s *Server) sessionPrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-prompt hook: block until plugin responds.
+	// Pre-prompt / chat-message hook: block until plugin responds.
+	// Plugin can:
+	//   - allow: proceed with original text
+	//   - modify: proceed with modifiedText
+	//   - block: refuse the message
 	if req.Hook {
-		resp := s.createHook("pre-prompt", "prompt", text, nil, 10*time.Second)
+		resp := s.createHook("chat-message", "prompt", text, nil, 10*time.Second)
 		switch resp.action {
 		case "block":
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "blocked by plugin: " + resp.reason})
 			return
+		case "modify":
+			if resp.modifiedText != "" {
+				text = resp.modifiedText
+			}
 		case "timeout":
-			// Proceed anyway on timeout — don't block the user indefinitely.
+			// Proceed anyway on timeout.
 		}
 	}
 
@@ -742,10 +751,14 @@ func (s *Server) createHook(kind, tool, subject string, args json.RawMessage, ti
 	s.hookMu.Unlock()
 
 	// Emit the hook event so plugins can see it.
+	payload := fmt.Sprintf("hook:%s id=%s tool=%s", kind, id, tool)
+	if subject != "" {
+		payload += fmt.Sprintf(" subject=%q", subject)
+	}
 	s.bc.Emit(event.Event{
 		Kind:  event.Notice,
 		Level: event.LevelInfo,
-		Text:  fmt.Sprintf("hook:%s id=%s tool=%s", kind, id, tool),
+		Text:  payload,
 	})
 
 	// Block until response or timeout.
@@ -767,9 +780,10 @@ func (s *Server) nextHookSeq() int {
 
 func (s *Server) hookRespond(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID     string `json:"id"`
-		Action string `json:"action"` // "allow" | "block"
-		Reason string `json:"reason,omitempty"`
+		ID           string `json:"id"`
+		Action       string `json:"action"` // "allow" | "block" | "modify"
+		Reason       string `json:"reason,omitempty"`
+		ModifiedText string `json:"modifiedText,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
@@ -791,7 +805,7 @@ func (s *Server) hookRespond(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "hook not found or already resolved"})
 		return
 	}
-	ch <- hookResponse{action: req.Action, reason: req.Reason}
+	ch <- hookResponse{action: req.Action, reason: req.Reason, modifiedText: req.ModifiedText}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

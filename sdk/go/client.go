@@ -592,8 +592,9 @@ type HookAPI struct {
 
 // HookResponse is the plugin's answer to a pending hook.
 type HookResponse struct {
-	Action string `json:"action"` // "allow" | "block"
-	Reason string `json:"reason,omitempty"`
+	Action       string `json:"action"` // "allow" | "block" | "modify"
+	Reason       string `json:"reason,omitempty"`
+	ModifiedText string `json:"modifiedText,omitempty"` // set when action="modify"
 }
 
 // Respond answers a pending hook by its ID (from the hook event's text field).
@@ -601,6 +602,16 @@ func (h *HookAPI) Respond(ctx context.Context, id, action, reason string) error 
 	return h.client.postJSON(ctx, "/hook/respond", HookResponse{
 		Action: action,
 		Reason: reason,
+	}, nil)
+}
+
+// Modify responds to a hook with modified text. The server will use the
+// modified text in place of the original. Used for chat-message hooks.
+func (h *HookAPI) Modify(ctx context.Context, id, modifiedText, reason string) error {
+	return h.client.postJSON(ctx, "/hook/respond", HookResponse{
+		Action:       "modify",
+		Reason:       reason,
+		ModifiedText: modifiedText,
 	}, nil)
 }
 

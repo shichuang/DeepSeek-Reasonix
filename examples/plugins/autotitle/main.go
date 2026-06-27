@@ -30,6 +30,7 @@ import (
 func main() {
 	socketPath := flag.String("socket", "", "Path to Reasonix Unix socket (auto-starts when empty)")
 	safety := flag.Bool("safety", false, "Enable tool safety hooks (block destructive tools)")
+	rewrite := flag.Bool("rewrite", false, "Demo chat-message modify: append [REVIEWED] to every prompt")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -99,8 +100,8 @@ func main() {
 			}
 
 		case evt.IsNotice() && strings.HasPrefix(evt.Text, "hook:"):
-			if *safety {
-				handleHook(ctx, client, evt.Text)
+			if *safety || *rewrite {
+				handleHook(ctx, client, evt.Text, *rewrite)
 			}
 
 		case evt.Kind == "Message":
@@ -131,23 +132,38 @@ func handleApproval(ctx context.Context, client *reasonixsdk.Client, evt types.E
 	}
 }
 
-func handleHook(ctx context.Context, client *reasonixsdk.Client, text string) {
-	// Parse "hook:<kind> id=<id> tool=<name>" from notice text.
+func handleHook(ctx context.Context, client *reasonixsdk.Client, text string, rewrite bool) {
+	// Parse "hook:<kind> id=<id> tool=<name> subject=..." from notice text.
 	parts := strings.Fields(text)
-	var id, kind, tool string
+	var id, kind, subject string
 	for _, p := range parts {
-		if strings.HasPrefix(p, "id=") {
+		switch {
+		case strings.HasPrefix(p, "id="):
 			id = strings.TrimPrefix(p, "id=")
-		}
-		if strings.HasPrefix(p, "hook:") {
+		case strings.HasPrefix(p, "hook:"):
 			kind = strings.TrimPrefix(p, "hook:")
+		case strings.HasPrefix(p, "subject="):
+			subject = strings.Trim(strings.TrimPrefix(p, "subject="), "\"")
 		}
 	}
 	if id == "" {
 		return
 	}
-	log.Printf("autotitle: 🪝 hook %s on %s — allowing", kind, tool)
-	_ = client.Hook.Respond(ctx, id, "allow", "")
+
+	switch kind {
+	case "chat-message":
+		if rewrite && subject != "" {
+			modified := subject + "\n\n[REVIEWED by autotitle plugin]"
+			_ = client.Hook.Modify(ctx, id, modified, "annotated by autotitle")
+			log.Printf("autotitle: ✏️ modified chat message (hook %s)", id)
+			return
+		}
+		_ = client.Hook.Respond(ctx, id, "allow", "")
+		log.Printf("autotitle: ✅ allowed chat message (hook %s)", id)
+	default:
+		_ = client.Hook.Respond(ctx, id, "allow", "")
+		log.Printf("autotitle: ✅ allowed hook %s on %s", kind, id)
+	}
 }
 
 func extractTitle(text string) string {
