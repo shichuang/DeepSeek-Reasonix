@@ -1,0 +1,671 @@
+// Package sdkserver exposes a control.SessionAPI over HTTP on a Unix domain
+// socket, so external plugin processes can drive Reasonix programmatically. It
+// reuses the serve.Broadcaster for SSE event fan-out and follows the same
+// transport-agnostic pattern as the other frontends (chat TUI, ACP, serve).
+package sdkserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"reasonix/internal/control"
+	"reasonix/internal/event"
+	"reasonix/internal/memory"
+	"reasonix/internal/provider"
+	"reasonix/internal/serve"
+)
+
+// Server wraps a controller behind a Unix-socket HTTP API. One Server drives one
+// session; external processes (plugins) connect through the socket.
+type Server struct {
+	ctrl    control.SessionAPI
+	bc      *serve.Broadcaster
+	addr    string // socket path
+	version string
+}
+
+// New builds a Server. bc must be the controller's event sink.
+func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, version string) *Server {
+	return &Server{
+		ctrl:    ctrl,
+		bc:      bc,
+		addr:    socketPath,
+		version: version,
+	}
+}
+
+// SocketPath returns the Unix socket path the server listens on.
+func (s *Server) SocketPath() string { return s.addr }
+
+// Handler returns the HTTP routes for the SDK API.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("POST /session/prompt", s.sessionPrompt)
+	mux.HandleFunc("POST /session/cancel", s.sessionCancel)
+	mux.HandleFunc("GET /session/status", s.sessionStatus)
+	mux.HandleFunc("GET /session/history", s.sessionHistory)
+	mux.HandleFunc("GET /session/list", s.sessionList)
+	mux.HandleFunc("GET /files/read", s.filesRead)
+	mux.HandleFunc("GET /files/search", s.filesSearch)
+	mux.HandleFunc("GET /config", s.config)
+	mux.HandleFunc("POST /session/title", s.sessionTitle)
+	mux.HandleFunc("POST /session/notify", s.sessionNotify)
+	mux.HandleFunc("POST /session/approve", s.sessionApprove)
+	mux.HandleFunc("POST /session/answer", s.sessionAnswer)
+	mux.HandleFunc("POST /session/shell", s.sessionShell)
+	mux.HandleFunc("POST /session/auto-approve", s.sessionAutoApprove)
+	mux.HandleFunc("POST /session/plan-mode", s.sessionPlanMode)
+	mux.HandleFunc("POST /session/new", s.sessionNew)
+	mux.HandleFunc("POST /session/delete", s.sessionDelete)
+	mux.HandleFunc("POST /memory/add", s.memoryAdd)
+	mux.HandleFunc("POST /memory/forget", s.memoryForget)
+	mux.HandleFunc("GET /providers", s.providers)
+	mux.HandleFunc("GET /files/search-text", s.filesSearchText)
+	mux.HandleFunc("GET /files/tree", s.filesTree)
+	mux.HandleFunc("GET /events", s.events)
+	return mux
+}
+
+// ListenAndServe creates the Unix socket, removes any stale socket file, and
+// serves until the listener is closed or ctx is cancelled.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	// Remove stale socket file from a previous run.
+	if err := os.Remove(s.addr); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("sdkserver: remove stale socket %s: %w", s.addr, err)
+	}
+	// Ensure the parent directory exists.
+	if err := os.MkdirAll(filepath.Dir(s.addr), 0o700); err != nil {
+		return fmt.Errorf("sdkserver: create socket dir: %w", err)
+	}
+
+	listener, err := net.Listen("unix", s.addr)
+	if err != nil {
+		return fmt.Errorf("sdkserver: listen on %s: %w", s.addr, err)
+	}
+	// Restrict socket access to the owner.
+	if err := os.Chmod(s.addr, 0o600); err != nil {
+		slog.Warn("sdkserver: chmod socket", "path", s.addr, "err", err)
+	}
+
+	s.ctrl.EnableInteractiveApproval()
+
+	srv := &http.Server{Handler: s.Handler()}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+
+	slog.Info("sdkserver: listening", "socket", s.addr)
+	err = srv.Serve(listener)
+	// Clean up the socket file on exit.
+	_ = os.Remove(s.addr)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// --- handlers ---
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"version": s.version,
+	})
+}
+
+// sessionPrompt starts a turn and streams events as SSE until TurnDone.
+func (s *Server) sessionPrompt(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming not supported"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	// Subscribe to events BEFORE starting the turn so we don't miss any.
+	ch, unsub := s.bc.Subscribe()
+	defer unsub()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Start the turn in a background goroutine.
+	turnDone := make(chan error, 1)
+	go func() {
+		turnDone <- s.ctrl.Run(ctx, text)
+	}()
+
+	// Stream events until TurnDone or context cancelled.
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case err := <-turnDone:
+			// TurnDone event has already been emitted through the Broadcaster
+			// (with Err set on failure). Channel close signals stream end.
+			_ = err
+			return
+		case data, ok := <-ch:
+			if !ok {
+				return
+			}
+			// Write raw JSON as SSE data.
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) sessionCancel(_ http.ResponseWriter, _ *http.Request) {
+	s.ctrl.Cancel()
+}
+
+func (s *Server) sessionStatus(w http.ResponseWriter, _ *http.Request) {
+	st := s.ctrl.RuntimeStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"running":       st.Running,
+		"pendingPrompt": st.PendingPrompt,
+		"turn":          s.ctrl.Turn(),
+	})
+}
+
+func (s *Server) sessionHistory(w http.ResponseWriter, _ *http.Request) {
+	msgs := s.ctrl.History()
+	if msgs == nil {
+		msgs = []provider.Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) sessionList(w http.ResponseWriter, _ *http.Request) {
+	dir := s.ctrl.SessionDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}})
+		return
+	}
+	type sessionInfo struct {
+		Name    string `json:"name"`
+		ModTime string `json:"modTime"`
+		Size    int64  `json:"size"`
+	}
+	var sessions []sessionInfo
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		sessions = append(sessions, sessionInfo{
+			Name:    e.Name(),
+			ModTime: info.ModTime().UTC().Format(time.RFC3339),
+			Size:    info.Size(),
+		})
+	}
+	if sessions == nil {
+		sessions = []sessionInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) config(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspaceRoot": s.ctrl.WorkspaceRoot(),
+		"sessionDir":    s.ctrl.SessionDir(),
+		"model":         s.ctrl.Label(),
+	})
+}
+
+func (s *Server) sessionTitle(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "title is required"})
+		return
+	}
+	// Emit a notice so connected UIs can refresh the title.
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo, Text: "title:" + title})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "title": title})
+}
+
+func (s *Server) sessionNotify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Level   string `json:"level"`   // "info" or "warn"
+		Message string `json:"message"` // notification text
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
+		return
+	}
+	level := event.LevelInfo
+	if strings.ToLower(req.Level) == "warn" {
+		level = event.LevelWarn
+	}
+	s.bc.Emit(event.Event{Kind: event.Notice, Level: level, Text: msg})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionApprove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID      string `json:"id"`
+		Allow   bool   `json:"allow"`
+		Session bool   `json:"session"` // grant for entire session
+		Persist bool   `json:"persist"` // persist to config
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	s.ctrl.Approve(req.ID, req.Allow, req.Session, req.Persist)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionAnswer(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID      string            `json:"id"`
+		Answers []event.AskAnswer `json:"answers"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	s.ctrl.AnswerQuestion(req.ID, req.Answers)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionShell(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "command is required"})
+		return
+	}
+	// RunShell submits the command as a user shell invocation ("!" prefix).
+	s.ctrl.RunShell(req.Command)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionAutoApprove(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.ctrl.SetAutoApproveTools(req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "autoApprove": req.Enabled})
+}
+
+func (s *Server) sessionPlanMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	s.ctrl.SetPlanMode(req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "planMode": req.Enabled})
+}
+
+func (s *Server) sessionNew(w http.ResponseWriter, _ *http.Request) {
+	if err := s.ctrl.NewSession(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) sessionDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+		return
+	}
+	handle := s.ctrl.BeginDestroySession(req.Path)
+	handle.Wait()
+	handle.Finish()
+	s.ctrl.CloseAfterDestroy()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) memoryAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Note string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Note) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "note is required"})
+		return
+	}
+	// Save as a project-scoped memory quick-add.
+	path, err := s.ctrl.QuickAdd(memory.ScopeProject, req.Note)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": path})
+}
+
+func (s *Server) memoryForget(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	if err := s.ctrl.ForgetMemory(req.Name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) providers(w http.ResponseWriter, _ *http.Request) {
+	// Return available skills + MCP server names as the provider surface.
+	skills := s.ctrl.Skills()
+	mcpNames := s.ctrl.ConfiguredMCPNames()
+	disconnectedMCP := s.ctrl.DisconnectedMCPNames()
+
+	type skillInfo struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	type mcpInfo struct {
+		Name      string `json:"name"`
+		Connected bool   `json:"connected"`
+	}
+	var skillList []skillInfo
+	for _, sk := range skills {
+		skillList = append(skillList, skillInfo{Name: sk.Name, Description: sk.Description})
+	}
+	if skillList == nil {
+		skillList = []skillInfo{}
+	}
+	var mcpList []mcpInfo
+	discMap := make(map[string]bool, len(disconnectedMCP))
+	for _, n := range disconnectedMCP {
+		discMap[n] = true
+	}
+	for _, n := range mcpNames {
+		mcpList = append(mcpList, mcpInfo{Name: n, Connected: !discMap[n]})
+	}
+	if mcpList == nil {
+		mcpList = []mcpInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"skills": skillList,
+		"mcp":    mcpList,
+		"model":  s.ctrl.Label(),
+	})
+}
+
+func (s *Server) filesRead(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+		return
+	}
+	// Resolve relative to the workspace root.
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(s.ctrl.WorkspaceRoot(), path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"path":    path,
+		"content": string(data),
+	})
+}
+
+func (s *Server) filesSearch(w http.ResponseWriter, r *http.Request) {
+	pattern := r.URL.Query().Get("pattern")
+	if pattern == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pattern is required"})
+		return
+	}
+	// Resolve relative to the workspace root.
+	searchRoot := s.ctrl.WorkspaceRoot()
+	fullPattern := pattern
+	if !filepath.IsAbs(pattern) {
+		fullPattern = filepath.Join(searchRoot, pattern)
+	}
+	matches, err := filepath.Glob(fullPattern)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Make paths relative to workspace root for cleaner output.
+	var rel []string
+	for _, m := range matches {
+		if rp, err := filepath.Rel(searchRoot, m); err == nil {
+			rel = append(rel, rp)
+		} else {
+			rel = append(rel, m)
+		}
+	}
+	if rel == nil {
+		rel = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"matches": rel})
+}
+
+func (s *Server) filesSearchText(w http.ResponseWriter, r *http.Request) {
+	pattern := r.URL.Query().Get("pattern")
+	if pattern == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pattern is required"})
+		return
+	}
+	rootDir := r.URL.Query().Get("dir")
+	if rootDir == "" {
+		rootDir = s.ctrl.WorkspaceRoot()
+	} else if !filepath.IsAbs(rootDir) {
+		rootDir = filepath.Join(s.ctrl.WorkspaceRoot(), rootDir)
+	}
+
+	var results []map[string]any
+	_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, pattern) {
+				rel, _ := filepath.Rel(rootDir, path)
+				results = append(results, map[string]any{
+					"file": rel, "line": i + 1, "text": line,
+				})
+				if len(results) >= 50 {
+					return filepath.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	if results == nil {
+		results = []map[string]any{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"matches": results})
+}
+
+func (s *Server) filesTree(w http.ResponseWriter, r *http.Request) {
+	rootDir := r.URL.Query().Get("dir")
+	if rootDir == "" {
+		rootDir = s.ctrl.WorkspaceRoot()
+	} else if !filepath.IsAbs(rootDir) {
+		rootDir = filepath.Join(s.ctrl.WorkspaceRoot(), rootDir)
+	}
+	depth := 3
+	if d := r.URL.Query().Get("depth"); d != "" {
+		if n, err := fmt.Sscanf(d, "%d", &depth); err != nil || n != 1 || depth < 1 || depth > 10 {
+			depth = 3
+		}
+	}
+
+	type entry struct {
+		Name     string  `json:"name"`
+		Path     string  `json:"path"`
+		IsDir    bool    `json:"isDir"`
+		Size     int64   `json:"size,omitempty"`
+		Children []entry `json:"children,omitempty"`
+	}
+	var walk func(dir string, currentDepth int) []entry
+	walk = func(dir string, currentDepth int) []entry {
+		if currentDepth > depth {
+			return nil
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil
+		}
+		var out []entry
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			rel, _ := filepath.Rel(rootDir, filepath.Join(dir, e.Name()))
+			ent := entry{Name: e.Name(), Path: rel, IsDir: e.IsDir()}
+			if !e.IsDir() {
+				if info, err := e.Info(); err == nil {
+					ent.Size = info.Size()
+				}
+			} else if currentDepth < depth {
+				ent.Children = walk(filepath.Join(dir, e.Name()), currentDepth+1)
+			}
+			out = append(out, ent)
+		}
+		return out
+	}
+	tree := walk(rootDir, 1)
+	if tree == nil {
+		tree = []entry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tree": tree})
+}
+
+// events streams all session events as SSE. This is the long-lived connection
+// that plugins hold to observe all activity.
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming not supported"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	ch, unsub := s.bc.Subscribe()
+	defer unsub()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data, ok := <-ch:
+			if !ok {
+				return
+			}
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		}
+	}
+}
+
+// --- helpers ---
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// DefaultSocketPath returns the conventional socket path for a session dir.
+func DefaultSocketPath(sessionDir string) string {
+	return filepath.Join(sessionDir, "reasonix.sock")
+}
+
+// StaleSocket returns true if the socket file exists but nothing is listening.
+func StaleSocket(path string) bool {
+	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+	if err != nil {
+		return true
+	}
+	_ = conn.Close()
+	return false
+}

@@ -1,0 +1,12 @@
+{
+  "name": "autotitle",
+  "version": "0.1.0",
+  "description": "Auto-generates session titles from user prompts in Reasonix",
+  "type": "sdk",
+  "main": "reasonix-autotitle",
+  "engines": {
+    "reasonix-sdk": ">=0.1.0"
+  },
+  "author": "Reasonix",
+  "license": "MIT"
+}
