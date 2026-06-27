@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -154,6 +155,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err := os.Chmod(s.addr, 0o600); err != nil {
 		slog.Warn("sdkserver: chmod socket", "path", s.addr, "err", err)
 	}
+
+	// Auto-start global plugins.
+	s.autoStartPlugins()
 
 	s.ctrl.EnableInteractiveApproval()
 
@@ -1193,6 +1197,49 @@ func (s *Server) hookExecute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"verdict": "allow"})
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown event: " + payload.Event})
+	}
+}
+
+// autoStartPlugins discovers and launches global SDK plugins on boot.
+func (s *Server) autoStartPlugins() {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	pluginDir := filepath.Join(home, ".reasonix", "plugins")
+	entries, err := os.ReadDir(pluginDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		manifestPath := filepath.Join(pluginDir, entry.Name(), "reasonix-plugin.json")
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			continue
+		}
+		var m struct {
+			Type string `json:"type"`
+			Main string `json:"main"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(data, &m) != nil || m.Type != "sdk" || m.Main == "" {
+			continue
+		}
+		bin := m.Main
+		if !filepath.IsAbs(bin) {
+			bin = filepath.Join(pluginDir, entry.Name(), bin)
+		}
+		cmd := exec.Command(bin, "--socket", s.addr)
+		cmd.Stderr = os.Stderr
+		cmd.Dir = filepath.Join(pluginDir, entry.Name())
+		if err := cmd.Start(); err != nil {
+			slog.Warn("sdkserver: plugin start", "name", m.Name, "err", err)
+			continue
+		}
+		slog.Info("sdkserver: plugin started", "name", m.Name, "main", m.Main)
 	}
 }
 
