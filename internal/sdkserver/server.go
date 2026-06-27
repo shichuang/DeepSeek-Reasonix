@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"reasonix/internal/control"
@@ -31,15 +33,25 @@ type Server struct {
 	bc      *serve.Broadcaster
 	addr    string // socket path
 	version string
+
+	hookMu       sync.Mutex
+	pendingHooks map[string]chan hookResponse
+	hookSeq      int
+}
+
+type hookResponse struct {
+	action string // "allow" | "block"
+	reason string
 }
 
 // New builds a Server. bc must be the controller's event sink.
 func New(ctrl control.SessionAPI, bc *serve.Broadcaster, socketPath string, version string) *Server {
 	return &Server{
-		ctrl:    ctrl,
-		bc:      bc,
-		addr:    socketPath,
-		version: version,
+		ctrl:         ctrl,
+		bc:           bc,
+		addr:         socketPath,
+		version:      version,
+		pendingHooks: make(map[string]chan hookResponse),
 	}
 }
 
@@ -69,6 +81,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /session/delete", s.sessionDelete)
 	mux.HandleFunc("POST /memory/add", s.memoryAdd)
 	mux.HandleFunc("POST /memory/forget", s.memoryForget)
+	mux.HandleFunc("POST /hook/respond", s.hookRespond)
+	mux.HandleFunc("GET /hook/pending", s.hookPending)
 	mux.HandleFunc("GET /providers", s.providers)
 	mux.HandleFunc("GET /files/search-text", s.filesSearchText)
 	mux.HandleFunc("GET /files/tree", s.filesTree)
@@ -647,7 +661,87 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// --- helpers ---
+// --- hook infrastructure ---
+
+// createHook emits a hook event, blocks until a plugin responds (or timeout),
+// and returns the response. timeout 0 means 30 seconds.
+func (s *Server) createHook(kind, tool, subject string, args json.RawMessage, timeout time.Duration) hookResponse {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	id := strconv.Itoa(s.nextHookSeq())
+	ch := make(chan hookResponse, 1)
+
+	s.hookMu.Lock()
+	s.pendingHooks[id] = ch
+	s.hookMu.Unlock()
+
+	// Emit the hook event so plugins can see it.
+	s.bc.Emit(event.Event{
+		Kind:  event.Notice,
+		Level: event.LevelInfo,
+		Text:  fmt.Sprintf("hook:%s id=%s tool=%s", kind, id, tool),
+	})
+
+	// Block until response or timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	select {
+	case resp := <-ch:
+		return resp
+	case <-ctx.Done():
+		return hookResponse{action: "timeout"}
+	}
+}
+
+func (s *Server) nextHookSeq() int {
+	s.hookSeq++
+	return s.hookSeq
+}
+
+func (s *Server) hookRespond(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID     string `json:"id"`
+		Action string `json:"action"` // "allow" | "block"
+		Reason string `json:"reason,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return
+	}
+	if req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+
+	s.hookMu.Lock()
+	ch, ok := s.pendingHooks[req.ID]
+	if ok {
+		delete(s.pendingHooks, req.ID)
+	}
+	s.hookMu.Unlock()
+
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "hook not found or already resolved"})
+		return
+	}
+	ch <- hookResponse{action: req.Action, reason: req.Reason}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) hookPending(w http.ResponseWriter, _ *http.Request) {
+	s.hookMu.Lock()
+	ids := make([]string, 0, len(s.pendingHooks))
+	for id := range s.pendingHooks {
+		ids = append(ids, id)
+	}
+	s.hookMu.Unlock()
+	if ids == nil {
+		ids = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pending": ids})
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

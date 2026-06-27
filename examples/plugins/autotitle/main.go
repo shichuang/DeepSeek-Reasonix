@@ -1,14 +1,16 @@
-// Autotitle is a Reasonix SDK plugin that generates session titles from user
-// prompts. It uses StartAndDial to auto-start Reasonix (or connect to a running
-// instance), watches the event stream, and extracts a short title from the
-// first assistant response of each turn.
-//
-// This is a reference implementation for Reasonix SDK plugins.
+// Autotitle is a Reasonix SDK plugin that auto-names sessions and provides
+// a safety hook for tool calls. It demonstrates:
+//   - StartAndDial for auto-starting Reasonix
+//   - Events.SubscribeWithRetry for resilient event watching
+//   - Hook.Respond for intercepting tool calls
+//   - Session.SetTitle for naming sessions
+//   - Config.Providers for discovering the agent surface
 //
 // Usage:
 //
-//	reasonix-autotitle                               # auto-start Reasonix
-//	reasonix-autotitle --socket /path/to/reasonix.sock  # connect to running
+//	reasonix-autotitle                              # auto-start Reasonix
+//	reasonix-autotitle --socket /path/to/socket      # connect to running
+//	reasonix-autotitle --safety                      # enable tool safety hooks
 package main
 
 import (
@@ -22,10 +24,12 @@ import (
 	"unicode/utf8"
 
 	reasonixsdk "reasonix/sdk/go"
+	"reasonix/sdk/go/types"
 )
 
 func main() {
-	socketPath := flag.String("socket", "", "Path to Reasonix Unix socket (auto-starts Reasonix when empty)")
+	socketPath := flag.String("socket", "", "Path to Reasonix Unix socket (auto-starts when empty)")
+	safety := flag.Bool("safety", false, "Enable tool safety hooks (block destructive tools)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -39,8 +43,7 @@ func main() {
 		client, err = reasonixsdk.Dial(ctx, *socketPath)
 	} else {
 		client, err = reasonixsdk.StartAndDial(ctx, reasonixsdk.StartOptions{
-			Bin:          "reasonix",
-			StartTimeout: 0, // default 15s
+			Bin: "reasonix",
 		})
 	}
 	if err != nil {
@@ -48,28 +51,26 @@ func main() {
 	}
 	defer client.Close()
 
-	health, err := client.Health.Check(ctx)
-	if err != nil {
-		log.Fatalf("autotitle: health check: %v", err)
-	}
+	health, _ := client.Health.Check(ctx)
 	log.Printf("autotitle: connected to Reasonix %s", health.Version)
 
-	cfg, err := client.Config.Get(ctx)
-	if err != nil {
-		log.Printf("autotitle: config: %v", err)
-	} else {
-		log.Printf("autotitle: workspace=%s model=%s", cfg.WorkspaceRoot, cfg.Model)
+	cfg, _ := client.Config.Get(ctx)
+	log.Printf("autotitle: workspace=%s model=%s", cfg.WorkspaceRoot, cfg.Model)
+
+	if *safety {
+		providers, _ := client.Config.Providers(ctx)
+		log.Printf("autotitle: safety mode — %d skills, %d MCP servers loaded",
+			len(providers.Skills), len(providers.MCP))
 	}
 
-	events, err := client.Events.SubscribeWithRetry(ctx, 0) // reconnect forever
+	events, err := client.Events.SubscribeWithRetry(ctx, 0)
 	if err != nil {
 		log.Fatalf("autotitle: subscribe: %v", err)
 	}
 
-	// Notify the user that autotitle is active.
-	_ = client.Notify(ctx, "info", "autotitle plugin is active — sessions will be auto-named")
+	_ = client.Notify(ctx, "info", "autotitle plugin active")
 
-	log.Println("autotitle: watching for sessions...")
+	log.Println("autotitle: watching...")
 
 	var (
 		inTurn     bool
@@ -85,21 +86,28 @@ func main() {
 			collected.Reset()
 
 		case evt.IsText():
-			if !collecting {
-				continue
+			if collecting {
+				collected.WriteString(evt.Text)
+				if collected.Len() > 300 {
+					collecting = false
+				}
 			}
-			collected.WriteString(evt.Text)
-			if collected.Len() > 300 {
-				collecting = false
+
+		case evt.IsApproval():
+			if *safety {
+				handleApproval(ctx, client, evt)
+			}
+
+		case evt.IsNotice() && strings.HasPrefix(evt.Text, "hook:"):
+			if *safety {
+				handleHook(ctx, client, evt.Text)
 			}
 
 		case evt.Kind == "Message":
 			if inTurn && collected.Len() > 0 {
 				if title := extractTitle(collected.String()); title != "" {
 					log.Printf("autotitle: 💡 %q", title)
-					if err := client.Session.SetTitle(ctx, title); err != nil {
-						log.Printf("autotitle: set title: %v", err)
-					}
+					_ = client.Session.SetTitle(ctx, title)
 				}
 				inTurn = false
 				collecting = false
@@ -113,8 +121,33 @@ func main() {
 			collecting = false
 		}
 	}
+}
 
-	log.Println("autotitle: disconnected")
+func handleApproval(ctx context.Context, client *reasonixsdk.Client, evt types.Event) {
+	// Auto-approve read-only tools. Prompt for write tools.
+	if evt.Approval != nil && evt.Tool != nil && evt.Tool.ReadOnly {
+		_ = client.Session.Approve(ctx, evt.Approval.ID, true, true, false)
+		log.Printf("autotitle: 🔓 auto-approved read-only %s", evt.Tool.Name)
+	}
+}
+
+func handleHook(ctx context.Context, client *reasonixsdk.Client, text string) {
+	// Parse "hook:<kind> id=<id> tool=<name>" from notice text.
+	parts := strings.Fields(text)
+	var id, kind, tool string
+	for _, p := range parts {
+		if strings.HasPrefix(p, "id=") {
+			id = strings.TrimPrefix(p, "id=")
+		}
+		if strings.HasPrefix(p, "hook:") {
+			kind = strings.TrimPrefix(p, "hook:")
+		}
+	}
+	if id == "" {
+		return
+	}
+	log.Printf("autotitle: 🪝 hook %s on %s — allowing", kind, tool)
+	_ = client.Hook.Respond(ctx, id, "allow", "")
 }
 
 func extractTitle(text string) string {

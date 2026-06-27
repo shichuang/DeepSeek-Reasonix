@@ -35,6 +35,7 @@ type Client struct {
 	Health  *HealthAPI
 	Config  *ConfigAPI
 	Memory  *MemoryAPI
+	Hook    *HookAPI
 
 	onClose func() error
 }
@@ -79,6 +80,7 @@ func DialWithOptions(ctx context.Context, socketPath string, opts DialOptions) (
 	c.Health = &HealthAPI{client: c}
 	c.Config = &ConfigAPI{client: c}
 	c.Memory = &MemoryAPI{client: c}
+	c.Hook = &HookAPI{client: c}
 
 	// Verify connectivity.
 	if _, err := c.Health.Check(ctx); err != nil {
@@ -517,4 +519,37 @@ func (m *MemoryAPI) Add(ctx context.Context, note string) (string, error) {
 // Forget removes a memory by name.
 func (m *MemoryAPI) Forget(ctx context.Context, name string) error {
 	return m.client.postJSON(ctx, "/memory/forget", map[string]string{"name": name}, nil)
+}
+
+// --- Hook API ---
+
+// HookAPI lets plugins intercept and respond to hook events. When a hook fires,
+// the server blocks until the plugin responds via Respond().
+type HookAPI struct {
+	client *Client
+}
+
+// HookResponse is the plugin's answer to a pending hook.
+type HookResponse struct {
+	Action string `json:"action"` // "allow" | "block"
+	Reason string `json:"reason,omitempty"`
+}
+
+// Respond answers a pending hook by its ID (from the hook event's text field).
+func (h *HookAPI) Respond(ctx context.Context, id, action, reason string) error {
+	return h.client.postJSON(ctx, "/hook/respond", HookResponse{
+		Action: action,
+		Reason: reason,
+	}, nil)
+}
+
+// Pending returns the list of pending hook IDs.
+func (h *HookAPI) Pending(ctx context.Context) ([]string, error) {
+	var result struct {
+		Pending []string `json:"pending"`
+	}
+	if err := h.client.getJSON(ctx, "/hook/pending", &result); err != nil {
+		return nil, err
+	}
+	return result.Pending, nil
 }
